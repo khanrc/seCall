@@ -44,6 +44,7 @@ fn sample_session() -> Session {
         session_type: "interactive".into(),
         archived: false,
         archived_at: None,
+        launch: Default::default(),
     }
 }
 

@@ -555,6 +555,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         }
     }
 

@@ -221,6 +221,7 @@ pub fn insert_minimal_session(db: &Database, id: &str) {
         session_type: "interactive".to_string(),
         archived: false,
         archived_at: None,
+        launch: Default::default(),
     };
     db.insert_session(&session).expect("insert minimal session");
 }

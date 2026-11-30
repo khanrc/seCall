@@ -12,13 +12,17 @@ use crate::ingest::markdown::{THINKING_CALLOUT, TOOL_CALLOUT, TOOL_FENCE, TOOL_O
 use crate::ingest::types::{Action, Role, Turn};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 
-/// Revision of the turns [`parse_turns_from_body`] reads from Markdown. Bump it
-/// when a change alters the turns read from existing Markdown: `secall sync`
-/// then refreshes every other host's session from its Markdown once.
+/// Revision of what `secall sync` reads from another host's Markdown: the
+/// turns [`parse_turns_from_body`] reads and the frontmatter a refresh stores.
+/// Bump it when a change alters what is read from existing Markdown:
+/// `secall sync` then refreshes every other host's session from its Markdown
+/// once.
 ///
 /// 1: thinking callouts leave turn content.
 /// 2: tool callouts leave turn content and become the turn's tool calls.
-pub const REPARSE_REVISION: u32 = 2;
+/// 3: the frontmatter's launch facts are stored. A host that synced Markdown
+///    carrying them before it could read them has skipped those files since.
+pub const REPARSE_REVISION: u32 = 3;
 
 fn role_from_str(s: &str) -> Option<Role> {
     match s {
@@ -331,6 +335,7 @@ Continued assistant turn.
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         let md = render_session(&session, chrono_tz::Tz::UTC);
         let turns = parse_turns_from_body(&extract_body_text(&md), "");
@@ -448,6 +453,7 @@ Continued assistant turn.
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         let md = render_session(&session, chrono_tz::Tz::UTC);
         let read: Vec<_> = parse_turns_from_body(&extract_body_text(&md), "")

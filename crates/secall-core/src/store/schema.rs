@@ -1,4 +1,4 @@
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 pub const CREATE_SESSIONS: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     is_archived   INTEGER NOT NULL DEFAULT 0,
     archived_at   TEXT,
     source_size   INTEGER,
-    source_mtime  INTEGER
+    source_mtime  INTEGER,
+    launch_source TEXT,
+    launch_client TEXT
 );
 ";
 

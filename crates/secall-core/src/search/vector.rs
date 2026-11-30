@@ -1027,6 +1027,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         // The Phase-2 batch guard checks session_exists, so the row must be present.
         db.insert_session(&session).unwrap();
@@ -1076,6 +1077,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         // Deliberately NOT inserting the session row — simulates it being deleted.
         let indexer = VectorIndexer::new(Box::new(FakeEmbedder));
@@ -1116,6 +1118,7 @@ mod tests {
             session_type: session_type.to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         }
     }
 
@@ -1335,6 +1338,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         db.insert_session(&session).unwrap();
         db.insert_vector(vector, id, 0, 0, "fake").unwrap();

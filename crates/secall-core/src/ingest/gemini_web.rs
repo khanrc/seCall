@@ -115,6 +115,7 @@ fn json_to_session(export: GeminiWebExport) -> Session {
         session_type: "interactive".to_string(),
         archived: false,
         archived_at: None,
+        launch: Default::default(),
     }
 }
 

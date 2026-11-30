@@ -1787,6 +1787,7 @@ mod tests {
                 is_sidechain: false,
             }],
             total_tokens: TokenUsage::default(),
+            launch: Default::default(),
         })
         .unwrap();
         db.update_session_vault_path("s-vault-root", rel).unwrap();
@@ -1854,6 +1855,7 @@ mod tests {
                 is_sidechain: false,
             }],
             total_tokens: TokenUsage::default(),
+            launch: Default::default(),
         };
         db.insert_session(&session).unwrap();
         db.insert_turn(&session.id, &session.turns[0]).unwrap();

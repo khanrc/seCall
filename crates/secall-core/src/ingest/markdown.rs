@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::types::{Action, Role, Session};
+use super::types::{Action, Launch, Role, Session};
 use super::{truncate_str, TOOL_OUTPUT_MAX_CHARS};
 
 // ─── Vault reverse-parsing ────────────────────────────────────────────────────
@@ -28,6 +28,17 @@ pub struct SessionFrontmatter {
     pub archived: Option<bool>,
     /// RFC3339 string.
     pub archived_at: Option<String>,
+    pub launch_source: Option<String>,
+    pub launch_client: Option<String>,
+}
+
+impl SessionFrontmatter {
+    pub fn launch(&self) -> Launch {
+        Launch {
+            source: self.launch_source.clone(),
+            client: self.launch_client.clone(),
+        }
+    }
 }
 
 /// vault 마크다운 파일에서 frontmatter YAML을 파싱.
@@ -50,10 +61,15 @@ pub fn parse_session_frontmatter(content: &str) -> crate::error::Result<SessionF
     Ok(parsed)
 }
 
-/// `content` with its frontmatter's `session_type` set, or `None` when the
-/// frontmatter has no `session_type` line. The body and line endings are left
-/// as they are.
-pub fn with_frontmatter_session_type(content: &str, session_type: &str) -> Option<String> {
+/// `content` with its frontmatter's launch facts and `session_type` set where
+/// `render_session` writes them, the launch lines just before `session_type`.
+/// `None` when the frontmatter has no `session_type` line. The body and line
+/// endings are left as they are.
+pub fn with_frontmatter_classification(
+    content: &str,
+    launch: &Launch,
+    session_type: &str,
+) -> Option<String> {
     let opening = content.split_inclusive('\n').next()?;
     if opening.trim_end() != "---" {
         return None;
@@ -61,18 +77,43 @@ pub fn with_frontmatter_session_type(content: &str, session_type: &str) -> Optio
     let front_end = opening.len() + content[opening.len()..].find("\n---")? + 1;
     let (front, body) = content.split_at(front_end);
     let mut found = false;
-    let front: String = front
-        .split_inclusive('\n')
-        .map(|line| {
-            if found || !line.starts_with("session_type:") {
-                return line.to_string();
-            }
-            found = true;
-            let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
-            format!("session_type: {session_type}{eol}")
+    let mut out = String::with_capacity(content.len());
+    for line in front.split_inclusive('\n') {
+        if LAUNCH_KEYS.iter().any(|key| is_frontmatter_key(line, key)) {
+            continue;
+        }
+        if found || !is_frontmatter_key(line, "session_type") {
+            out.push_str(line);
+            continue;
+        }
+        found = true;
+        let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+        for launch_line in launch_lines(launch) {
+            out.push_str(&launch_line);
+            out.push_str(eol);
+        }
+        out.push_str(&format!("session_type: {session_type}{eol}"));
+    }
+    found.then(|| out + body)
+}
+
+const LAUNCH_KEYS: [&str; 2] = ["launch_source", "launch_client"];
+
+fn is_frontmatter_key(line: &str, key: &str) -> bool {
+    line.strip_prefix(key)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The frontmatter lines recording `launch`, without line endings.
+fn launch_lines(launch: &Launch) -> impl Iterator<Item = String> + '_ {
+    LAUNCH_KEYS
+        .into_iter()
+        .zip([&launch.source, &launch.client])
+        .filter_map(|(key, value)| {
+            value
+                .as_ref()
+                .map(|value| format!("{key}: \"{}\"", escape_yaml_string(value)))
         })
-        .collect();
-    found.then(|| front + body)
 }
 
 /// frontmatter 이후의 본문 텍스트 추출 (턴 내용).
@@ -154,6 +195,10 @@ pub fn render_session(session: &Session, tz: chrono_tz::Tz) -> String {
         out.push_str(&format!("summary: \"{escaped}\"\n"));
     }
     out.push_str("status: raw\n");
+    for line in launch_lines(&session.launch) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out.push_str(&format!("session_type: {}\n", session.session_type));
     out.push_str("---\n\n");
 
@@ -354,8 +399,23 @@ pub fn full_id_filename(name: &str, session_id: &str) -> Option<String> {
     Some(format!("{base}_{id}.md"))
 }
 
+/// `s` as the inside of a YAML double-quoted scalar on one line. A line break
+/// or other control character would end the frontmatter line or the scalar; a
+/// tab is allowed there as it is.
 fn escape_yaml_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut escaped = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push('\t'),
+            c if c.is_ascii_control() => escaped.push_str(&format!("\\x{:02X}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// 세션의 첫 User 턴에서 비어있지 않은 첫 줄을 80자로 truncate하여 반환.
@@ -489,6 +549,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         }
     }
 
@@ -848,9 +909,10 @@ mod tests {
     }
 
     #[test]
-    fn with_frontmatter_session_type_changes_only_the_frontmatter() {
+    fn with_frontmatter_classification_changes_only_the_frontmatter() {
+        let none = Launch::default();
         let content = "---\nsession_id: s\nsession_type: interactive\n---\n\n## Turn 1 — User (05:30)\n\nsession_type: interactive\n";
-        let changed = with_frontmatter_session_type(content, "automated").unwrap();
+        let changed = with_frontmatter_classification(content, &none, "automated").unwrap();
         assert_eq!(
             changed,
             "---\nsession_id: s\nsession_type: automated\n---\n\n## Turn 1 — User (05:30)\n\nsession_type: interactive\n"
@@ -863,21 +925,66 @@ mod tests {
             Some("automated")
         );
         assert_eq!(
-            with_frontmatter_session_type(
+            with_frontmatter_classification(
                 "---\r\nsession_type: interactive\r\n---\r\nbody\r\n",
+                &none,
                 "automated"
             )
             .as_deref(),
             Some("---\r\nsession_type: automated\r\n---\r\nbody\r\n")
         );
         assert_eq!(
-            with_frontmatter_session_type("---\nsession_id: s\n---\n", "automated"),
+            with_frontmatter_classification("---\nsession_id: s\n---\n", &none, "automated"),
             None
         );
         assert_eq!(
-            with_frontmatter_session_type("no frontmatter", "automated"),
+            with_frontmatter_classification("no frontmatter", &none, "automated"),
             None
         );
+    }
+
+    #[test]
+    fn with_frontmatter_classification_writes_launch_where_render_does() {
+        let launch = Launch {
+            source: Some("subagent:thread_spawn".to_string()),
+            client: Some("Claude \"Code\"".to_string()),
+        };
+        let mut session = make_session(vec![]);
+        session.launch = launch.clone();
+        session.session_type = "automated".to_string();
+        let rendered = render_session(&session, chrono_tz::Tz::UTC);
+
+        let written = "status: raw\nlaunch_source: \"subagent:thread_spawn\"\nlaunch_client: \"Claude \\\"Code\\\"\"\nsession_type: automated\n";
+        assert!(rendered.contains(written), "{rendered}");
+
+        // A file rendered before launch facts were recorded gains them, laid out
+        // as a fresh render would be, and a stale fact is replaced.
+        let older = rendered.replacen(
+            written,
+            "status: raw\nlaunch_source: \"exec\"\nsession_type: interactive\n",
+            1,
+        );
+        assert_eq!(
+            with_frontmatter_classification(&older, &launch, "automated").as_deref(),
+            Some(rendered.as_str())
+        );
+
+        let fm = parse_session_frontmatter(&rendered).unwrap();
+        assert_eq!(fm.launch(), launch);
+        assert_eq!(fm.session_type.as_deref(), Some("automated"));
+    }
+
+    #[test]
+    fn launch_facts_with_control_characters_read_back_from_frontmatter() {
+        let mut session = make_session(vec![]);
+        session.launch = Launch {
+            source: Some("exec".to_string()),
+            client: Some("line\nbreak\r\u{1}\ttab \\ \"q\"".to_string()),
+        };
+        let rendered = render_session(&session, chrono_tz::Tz::UTC);
+
+        let fm = parse_session_frontmatter(&rendered).unwrap();
+        assert_eq!(fm.launch(), session.launch);
     }
 
     // P49 ─ 같은 role 연속 turn 헤더 강등 (h2 → h3) 회귀 테스트
