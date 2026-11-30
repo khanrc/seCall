@@ -53,6 +53,18 @@ pub struct Session {
     pub archived: bool,
     /// archive 된 시각 (archived=true 일 때만 Some)
     pub archived_at: Option<DateTime<Utc>>,
+    pub launch: Launch,
+}
+
+/// How a session was started, as its agent recorded it. These are facts for
+/// classification rules to match; what they mean is the configuration's call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launch {
+    /// The agent's own category for how the session started, such as Codex's
+    /// `exec` or `subagent:thread_spawn`.
+    pub source: Option<String>,
+    /// The program that started the session, such as Codex's `originator`.
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

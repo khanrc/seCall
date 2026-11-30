@@ -486,7 +486,7 @@ secall embed --concurrency 4 --batch-size 32
 
 ### 세션 분류
 
-config에서 정의한 regex 규칙으로 수집 시 세션을 자동 태깅합니다:
+config에서 정의한 규칙으로 수집 시 세션을 자동 태깅합니다:
 
 ```toml
 [ingest.classification]
@@ -500,12 +500,22 @@ session_type = "automated"
 [[ingest.classification.rules]]
 pattern = "^# Wiki Incremental Update Prompt"
 session_type = "automated"
+
+# Codex sessions another program launched
+[[ingest.classification.rules]]
+launch_source = '^(exec|subagent:)'
+session_type = "automated"
 ```
 
-- **수집 시 자동 분류** — 첫 번째 user turn 내용을 rules 순서대로 매칭 (첫 번째 매칭 적용)
+- **수집 시 자동 분류** — rules 순서대로 매칭 (첫 번째 매칭 적용). 한 rule의 조건은 모두 맞아야 한다:
+  - `pattern`: 첫 번째 user turn 내용 (regex)
+  - `project`: 세션 project (정확히 일치)
+  - `launch_source`: agent가 기록한 세션 시작 방식 (regex). Codex는 rollout `session_meta.source`를 `cli`, `vscode`, `exec`, `subagent:review`, `subagent:thread_spawn`처럼 적는다
+  - `launch_client`: 세션을 띄운 프로그램 (regex). Codex는 `session_meta.originator`
+  - 시작 정보는 vault frontmatter의 `launch_source`/`launch_client`로 다른 host에도 전달되고, 기록하지 않은 세션은 `launch_*` 조건에 맞지 않는다
 - **임베딩 선택적 스킵** — `skip_embed_types`에 지정된 타입은 벡터 임베딩 생략으로 비용 절감
 - **검색 필터** — `recall` 및 MCP `recall` 도구가 기본적으로 `automated` 세션 제외 (`--include-automated` 플래그로 포함 가능)
-- **소급 분류** — `secall classify --dry-run` / `secall classify`로 기존 세션 일괄 재분류
+- **소급 분류** — `secall classify --dry-run` / `secall classify`로 기존 세션 일괄 재분류. 이 host의 Codex 세션은 rollout에서 시작 정보를 다시 읽어 채운다
 
 ### 위키 생성
 

@@ -8,13 +8,13 @@ use secall_core::{
             detect_parser, find_claude_sessions, find_codex_sessions, find_gemini_sessions,
             find_sessions_for_cwd, is_subagent_path,
         },
-        AgentKind,
+        AgentKind, Launch,
     },
     jobs::ProgressSink,
     search::tokenizer::create_tokenizer,
     search::{Bm25Indexer, SearchEngine},
     store::{get_default_db_path, Database, ReconcileOutcome, SessionRepo},
-    vault::{Config, Vault},
+    vault::{config::ClassificationRule, Config, Vault},
 };
 
 use crate::output::{print_ingest_result, OutputFormat};
@@ -534,26 +534,14 @@ pub async fn ingest_sessions(
 
 /// 분류 규칙(`config.ingest.classification.rules`)을 한 번만 컴파일.
 ///
-/// regex 패턴 컴파일 실패 또는 `pattern`/`project` 둘 다 없는 룰은 fast-fail.
+/// regex 컴파일 실패 또는 조건이 하나도 없는 룰은 fast-fail.
 pub(crate) fn compile_classification_rules(config: &Config) -> Result<Vec<CompiledRule>> {
-    let classification = &config.ingest.classification;
-    classification
+    config
+        .ingest
+        .classification
         .rules
         .iter()
-        .map(|rule| {
-            if let Some(pattern) = &rule.pattern {
-                regex::Regex::new(pattern)
-                    .map(|re| CompiledRule::Pattern(re, rule.session_type.clone()))
-                    .map_err(|e| anyhow!("invalid regex pattern {:?}: {}", pattern, e))
-            } else if let Some(project) = &rule.project {
-                Ok(CompiledRule::Project(project.clone(), rule.session_type.clone()))
-            } else {
-                Err(anyhow!(
-                    "classification rule missing both 'pattern' and 'project' fields (session_type: {:?})",
-                    rule.session_type
-                ))
-            }
-        })
+        .map(CompiledRule::compile)
         .collect()
 }
 
@@ -1081,41 +1069,87 @@ pub async fn unload_ollama_embed_model(config: &Config) {
     }
 }
 
-/// 분류 규칙 — regex 패턴 또는 project 이름 매칭
-pub(crate) enum CompiledRule {
-    Pattern(regex::Regex, String),
-    Project(String, String),
+/// What classification rules match a session on.
+pub(crate) struct ClassifyInput<'a> {
+    /// The first user turn a harness did not inject; empty when there is none.
+    pub first_user_content: &'a str,
+    pub project: Option<&'a str>,
+    pub launch: &'a Launch,
 }
 
-/// 컴파일된 규칙, 첫 번째 user turn 내용, 세션 project로 session_type 결정.
+/// A classification rule with its regexes compiled. It matches a session when
+/// every condition it names holds.
+pub(crate) struct CompiledRule {
+    pattern: Option<regex::Regex>,
+    project: Option<String>,
+    launch_source: Option<regex::Regex>,
+    launch_client: Option<regex::Regex>,
+    session_type: String,
+}
+
+impl CompiledRule {
+    fn compile(rule: &ClassificationRule) -> Result<Self> {
+        let regex = |key: &str, pattern: &Option<String>| {
+            pattern
+                .as_deref()
+                .map(|pattern| {
+                    regex::Regex::new(pattern)
+                        .map_err(|e| anyhow!("invalid {key} regex {pattern:?}: {e}"))
+                })
+                .transpose()
+        };
+        let compiled = Self {
+            pattern: regex("pattern", &rule.pattern)?,
+            project: rule.project.clone(),
+            launch_source: regex("launch_source", &rule.launch_source)?,
+            launch_client: regex("launch_client", &rule.launch_client)?,
+            session_type: rule.session_type.clone(),
+        };
+        if compiled.pattern.is_none()
+            && compiled.project.is_none()
+            && compiled.launch_source.is_none()
+            && compiled.launch_client.is_none()
+        {
+            return Err(anyhow!(
+                "classification rule names no condition (pattern, project, launch_source, or launch_client) (session_type: {:?})",
+                rule.session_type
+            ));
+        }
+        Ok(compiled)
+    }
+
+    fn matches(&self, input: &ClassifyInput) -> bool {
+        // A fact the session lacks fails the condition on it.
+        let fact = |condition: &Option<regex::Regex>, value: Option<&str>| {
+            condition
+                .as_ref()
+                .map_or(true, |re| value.is_some_and(|value| re.is_match(value)))
+        };
+        self.pattern
+            .as_ref()
+            .map_or(true, |re| re.is_match(input.first_user_content))
+            && self
+                .project
+                .as_deref()
+                .map_or(true, |project| input.project == Some(project))
+            && fact(&self.launch_source, input.launch.source.as_deref())
+            && fact(&self.launch_client, input.launch.client.as_deref())
+    }
+}
+
+/// The type of the first rule matching the session, or `default_type`.
 pub(crate) fn apply_classification(
     compiled_rules: &[CompiledRule],
-    first_user_content: &str,
-    project: Option<&str>,
+    input: &ClassifyInput,
     default_type: &str,
 ) -> String {
-    if compiled_rules.is_empty() {
-        return default_type.to_string();
-    }
     compiled_rules
         .iter()
-        .find_map(|rule| match rule {
-            CompiledRule::Pattern(re, session_type) => {
-                if re.is_match(first_user_content) {
-                    Some(session_type.clone())
-                } else {
-                    None
-                }
-            }
-            CompiledRule::Project(proj, session_type) => {
-                if project.map(|p| p == proj).unwrap_or(false) {
-                    Some(session_type.clone())
-                } else {
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(|| default_type.to_string())
+        .find(|rule| rule.matches(input))
+        .map_or_else(
+            || default_type.to_string(),
+            |rule| rule.session_type.clone(),
+        )
 }
 
 /// How to re-ingest a session that already exists in the DB.
@@ -1238,18 +1272,17 @@ fn ingest_single_session(
         return SessionOutcome::Complete;
     }
 
-    // 세션 분류: 첫 번째 user turn의 내용 또는 project 이름을 규칙과 매칭
-    {
-        let first_user_content = secall_core::ingest::first_real_user_turn(&session.turns)
-            .map(|t| t.content.as_str())
-            .unwrap_or("");
-        session.session_type = apply_classification(
-            compiled_rules,
-            first_user_content,
-            session.project.as_deref(),
-            &config.ingest.classification.default,
-        );
-    }
+    session.session_type = apply_classification(
+        compiled_rules,
+        &ClassifyInput {
+            first_user_content: secall_core::ingest::first_real_user_turn(&session.turns)
+                .map(|t| t.content.as_str())
+                .unwrap_or(""),
+            project: session.project.as_deref(),
+            launch: &session.launch,
+        },
+        &config.ingest.classification.default,
+    );
 
     // 실제 session.id 기준 중복 체크 (--force 시 기존 데이터 삭제 후 재삽입)
     // compact 후 turn 수가 크게 증가한 경우 자동 재인제스트.
@@ -1527,7 +1560,6 @@ fn find_session_by_id(id: &str) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex::Regex;
 
     #[test]
     fn source_changed_detects_growth_and_skips_unchanged() {
@@ -1581,25 +1613,54 @@ mod tests {
         }
     }
 
+    fn rule(
+        pattern: Option<&str>,
+        project: Option<&str>,
+        launch_source: Option<&str>,
+        session_type: &str,
+    ) -> CompiledRule {
+        CompiledRule::compile(&ClassificationRule {
+            pattern: pattern.map(str::to_string),
+            project: project.map(str::to_string),
+            launch_source: launch_source.map(str::to_string),
+            launch_client: None,
+            session_type: session_type.to_string(),
+        })
+        .unwrap()
+    }
+
     fn pattern_rules(patterns: &[(&str, &str)]) -> Vec<CompiledRule> {
         patterns
             .iter()
-            .map(|(p, t)| CompiledRule::Pattern(Regex::new(p).unwrap(), t.to_string()))
+            .map(|(p, t)| rule(Some(p), None, None, t))
             .collect()
     }
 
     fn project_rules(projects: &[(&str, &str)]) -> Vec<CompiledRule> {
         projects
             .iter()
-            .map(|(p, t)| CompiledRule::Project(p.to_string(), t.to_string()))
+            .map(|(p, t)| rule(None, Some(p), None, t))
             .collect()
+    }
+
+    const NO_LAUNCH: Launch = Launch {
+        source: None,
+        client: None,
+    };
+
+    fn input<'a>(first_user_content: &'a str, project: Option<&'a str>) -> ClassifyInput<'a> {
+        ClassifyInput {
+            first_user_content,
+            project,
+            launch: &NO_LAUNCH,
+        }
     }
 
     #[test]
     fn test_matches_first_rule() {
         let r = pattern_rules(&[("^\\[자동화\\]", "automated")]);
         assert_eq!(
-            apply_classification(&r, "[자동화] 월간 보고", None, "interactive"),
+            apply_classification(&r, &input("[자동화] 월간 보고", None), "interactive"),
             "automated"
         );
     }
@@ -1608,7 +1669,7 @@ mod tests {
     fn test_matches_second_rule() {
         let r = pattern_rules(&[("^\\[자동화\\]", "automated"), ("^# Wiki", "automated")]);
         assert_eq!(
-            apply_classification(&r, "# Wiki Update", None, "interactive"),
+            apply_classification(&r, &input("# Wiki Update", None), "interactive"),
             "automated"
         );
     }
@@ -1617,7 +1678,7 @@ mod tests {
     fn test_no_match_uses_default() {
         let r = pattern_rules(&[("^\\[자동화\\]", "automated")]);
         assert_eq!(
-            apply_classification(&r, "일반 질문입니다", None, "interactive"),
+            apply_classification(&r, &input("일반 질문입니다", None), "interactive"),
             "interactive"
         );
     }
@@ -1625,7 +1686,7 @@ mod tests {
     #[test]
     fn test_empty_rules_returns_default() {
         assert_eq!(
-            apply_classification(&[], "아무 내용", None, "interactive"),
+            apply_classification(&[], &input("아무 내용", None), "interactive"),
             "interactive"
         );
     }
@@ -1634,7 +1695,7 @@ mod tests {
     fn test_empty_content() {
         let r = pattern_rules(&[("^\\[자동화\\]", "automated")]);
         assert_eq!(
-            apply_classification(&r, "", None, "interactive"),
+            apply_classification(&r, &input("", None), "interactive"),
             "interactive"
         );
     }
@@ -1643,7 +1704,7 @@ mod tests {
     fn test_first_match_wins() {
         let r = pattern_rules(&[("test", "type-a"), ("test", "type-b")]);
         assert_eq!(
-            apply_classification(&r, "test content", None, "default"),
+            apply_classification(&r, &input("test content", None), "default"),
             "type-a"
         );
     }
@@ -1652,7 +1713,7 @@ mod tests {
     fn test_project_rule_matches() {
         let r = project_rules(&[("macbook", "automated")]);
         assert_eq!(
-            apply_classification(&r, "아무 내용", Some("macbook"), "interactive"),
+            apply_classification(&r, &input("아무 내용", Some("macbook")), "interactive"),
             "automated"
         );
     }
@@ -1661,7 +1722,7 @@ mod tests {
     fn test_project_rule_no_match() {
         let r = project_rules(&[("macbook", "automated")]);
         assert_eq!(
-            apply_classification(&r, "아무 내용", Some("otherproject"), "interactive"),
+            apply_classification(&r, &input("아무 내용", Some("otherproject")), "interactive"),
             "interactive"
         );
     }
@@ -1670,7 +1731,7 @@ mod tests {
     fn test_project_rule_no_project_field() {
         let r = project_rules(&[("macbook", "automated")]);
         assert_eq!(
-            apply_classification(&r, "아무 내용", None, "interactive"),
+            apply_classification(&r, &input("아무 내용", None), "interactive"),
             "interactive"
         );
     }
@@ -1678,16 +1739,76 @@ mod tests {
     #[test]
     fn test_mixed_rules_project_wins_first() {
         let r = vec![
-            CompiledRule::Project("macbook".to_string(), "automated".to_string()),
-            CompiledRule::Pattern(
-                Regex::new("^\\[자동화\\]").unwrap(),
-                "automated".to_string(),
-            ),
+            rule(None, Some("macbook"), None, "automated"),
+            rule(Some("^\\[자동화\\]"), None, None, "automated"),
         ];
         // project 규칙이 앞에 있으므로 macbook 프로젝트는 project 규칙으로 먼저 매칭
         assert_eq!(
-            apply_classification(&r, "일반 내용", Some("macbook"), "interactive"),
+            apply_classification(&r, &input("일반 내용", Some("macbook")), "interactive"),
             "automated"
         );
+    }
+
+    #[test]
+    fn launch_rule_matches_the_recorded_fact_only() {
+        let r = vec![rule(None, None, Some("^(exec|subagent:)"), "automated")];
+        let classify = |source: Option<&str>| {
+            let launch = Launch {
+                source: source.map(str::to_string),
+                client: None,
+            };
+            apply_classification(
+                &r,
+                &ClassifyInput {
+                    first_user_content: "Review this diff",
+                    project: None,
+                    launch: &launch,
+                },
+                "interactive",
+            )
+        };
+        assert_eq!(classify(Some("exec")), "automated");
+        assert_eq!(classify(Some("subagent:thread_spawn")), "automated");
+        assert_eq!(classify(Some("cli")), "interactive");
+        assert_eq!(classify(None), "interactive", "no fact, no match");
+    }
+
+    #[test]
+    fn rule_conditions_must_all_hold() {
+        let r = vec![rule(Some("^Review"), None, Some("^exec$"), "code_review")];
+        let exec = Launch {
+            source: Some("exec".to_string()),
+            client: None,
+        };
+        let classify = |content: &str, launch: &Launch| {
+            apply_classification(
+                &r,
+                &ClassifyInput {
+                    first_user_content: content,
+                    project: None,
+                    launch,
+                },
+                "interactive",
+            )
+        };
+        assert_eq!(classify("Review this diff", &exec), "code_review");
+        assert_eq!(classify("Review this diff", &NO_LAUNCH), "interactive");
+        assert_eq!(classify("Explain this diff", &exec), "interactive");
+    }
+
+    #[test]
+    fn compile_rejects_a_rule_without_conditions_or_with_a_bad_regex() {
+        let mut bare = ClassificationRule {
+            pattern: None,
+            project: None,
+            launch_source: None,
+            launch_client: None,
+            session_type: "automated".to_string(),
+        };
+        assert!(CompiledRule::compile(&bare).is_err());
+        bare.launch_client = Some("(".to_string());
+        assert!(CompiledRule::compile(&bare).is_err());
+        bare.launch_client = Some("^Claude Code$".to_string());
+        assert!(CompiledRule::compile(&bare).is_ok());
     }
 }

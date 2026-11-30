@@ -265,6 +265,7 @@ fn conversation_to_session(conv: &Conversation) -> crate::error::Result<Session>
         session_type: "interactive".to_string(),
         archived: false,
         archived_at: None,
+        launch: Default::default(),
     })
 }
 

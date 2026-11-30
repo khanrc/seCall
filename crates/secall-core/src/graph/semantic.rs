@@ -333,6 +333,8 @@ mod tests {
             session_type: None,
             archived: None,
             archived_at: None,
+            launch_source: None,
+            launch_client: None,
         }
     }
 

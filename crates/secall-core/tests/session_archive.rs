@@ -61,6 +61,7 @@ fn make_session(id: &str, body_word: &str) -> Session {
             is_sidechain: false,
         }],
         total_tokens: TokenUsage::default(),
+        launch: Default::default(),
     }
 }
 

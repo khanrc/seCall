@@ -14,7 +14,9 @@ pub use markdown_reparse::parse_turns_from_body;
 pub mod opencode;
 pub mod types;
 
-pub use types::{Action, AgentKind, Role, Session, TokenUsage, Turn, AUTOMATED_SESSION_TYPE};
+pub use types::{
+    Action, AgentKind, Launch, Role, Session, TokenUsage, Turn, AUTOMATED_SESSION_TYPE,
+};
 
 /// Most chars of a tool's output a parser keeps in `Action::ToolUse`. Output is
 /// not indexed, and the vault markdown shows only this much of it, so a parser
@@ -194,6 +196,7 @@ mod tests {
             session_type: "interactive".into(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         }
     }
 

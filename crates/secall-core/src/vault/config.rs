@@ -297,7 +297,7 @@ impl Default for LogConfig {
 }
 
 /// 단일 세션 분류 규칙
-/// pattern 또는 project 중 하나 이상 지정해야 함.
+/// 아래 조건 중 하나 이상 지정해야 하며, 지정한 조건이 모두 맞아야 매칭된다.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClassificationRule {
     /// 첫 번째 user turn 내용에 매칭할 regex 패턴 (선택)
@@ -306,6 +306,15 @@ pub struct ClassificationRule {
     /// 세션의 project 필드와 정확히 일치할 프로젝트명 (선택)
     #[serde(default)]
     pub project: Option<String>,
+    /// Regex for how the agent says the session started, such as Codex's
+    /// `exec` or `subagent:thread_spawn` (optional). A session without the
+    /// fact does not match.
+    #[serde(default)]
+    pub launch_source: Option<String>,
+    /// Regex for the program that started the session, such as Codex's
+    /// `originator` (optional). A session without the fact does not match.
+    #[serde(default)]
+    pub launch_client: Option<String>,
     /// 매칭 시 부여할 session_type (예: "automated", "health_check")
     pub session_type: String,
 }

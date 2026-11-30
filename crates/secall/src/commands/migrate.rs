@@ -374,6 +374,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         })
         .unwrap();
         db.update_session_vault_path(id, &format!("{DAY}/{vault_name}"))

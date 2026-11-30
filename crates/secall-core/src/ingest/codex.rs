@@ -6,7 +6,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::types::{Action, AgentKind, Role, Session, Turn};
+use super::types::{Action, AgentKind, Launch, Role, Session, Turn};
 use super::{truncate_str, SessionParser, TOOL_OUTPUT_MAX_CHARS};
 
 pub struct CodexParser;
@@ -78,6 +78,55 @@ struct SessionMeta {
     #[allow(dead_code)]
     #[serde(default)]
     model_provider: Option<String>,
+    /// How Codex started the session: `cli`, `vscode`, `exec`, or a
+    /// `{"subagent": …}` object.
+    #[serde(default)]
+    source: serde_json::Value,
+    /// The client that started the session, such as `codex-tui`, or the name
+    /// an app-server client gave itself.
+    #[serde(default)]
+    originator: Option<String>,
+}
+
+impl SessionMeta {
+    fn launch(&self) -> Launch {
+        Launch {
+            source: source_label(&self.source),
+            client: self
+                .originator
+                .as_deref()
+                .map(str::trim)
+                .filter(|client| !client.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// `source` as one string. Codex writes a variant as its name, or as a
+/// one-key object holding the variant's payload, so `{"subagent":
+/// {"thread_spawn": {…}}}` reads `subagent:thread_spawn` and `{"subagent":
+/// {"other": "guardian"}}` reads `subagent:other:guardian`. A payload of
+/// several fields ends the name.
+fn source_label(source: &serde_json::Value) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current = source;
+    loop {
+        match current {
+            serde_json::Value::String(name) if !name.trim().is_empty() => {
+                parts.push(name.trim());
+                break;
+            }
+            serde_json::Value::Object(variant) if variant.len() == 1 => {
+                let Some((name, payload)) = variant.iter().next() else {
+                    break;
+                };
+                parts.push(name);
+                current = payload;
+            }
+            _ => break,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(":"))
 }
 
 /// response_item payload (untagged — type 필드로 수동 분기)
@@ -134,6 +183,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
     let mut meta_id: Option<String> = None;
     let mut meta_timestamp: Option<DateTime<Utc>> = None;
     let mut meta_cwd: Option<String> = None;
+    let mut meta_launch = Launch::default();
     let mut review_started = false;
     let mut review_events_only = true;
     let mut conversation_free = true;
@@ -174,18 +224,8 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
                     if meta_id.is_some() {
                         continue;
                     }
-                    if meta.id.trim().is_empty() {
-                        return Err(anyhow!("empty Codex session identity: {}", path.display()));
-                    }
-                    if let Some(ids) = file_ids {
-                        if uuid::Uuid::parse_str(&meta.id).ok() != Some(ids.thread_id) {
-                            return Err(anyhow!(
-                                "Codex rollout identity conflict: filename={}, header={}",
-                                ids.thread_id,
-                                meta.id
-                            ));
-                        }
-                    }
+                    check_header_identity(&meta.id, file_ids, path)?;
+                    meta_launch = meta.launch();
                     meta_id = Some(meta.id);
                     meta_cwd = meta.cwd;
                     meta_timestamp = meta
@@ -333,17 +373,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
         ));
     }
 
-    // A reverted thread's replacement rollout carries the thread's header ID,
-    // but its turns are not the original rollout's: indexing it under the
-    // header ID would overwrite that session.
-    let final_id = match file_ids {
-        Some(ids) if ids.is_revert() => ids.rollout_id.to_string(),
-        _ => meta_id.unwrap_or_else(|| {
-            file_ids
-                .map(|ids| ids.rollout_id.to_string())
-                .unwrap_or(session_id)
-        }),
-    };
+    let final_id = indexed_session_id(file_ids, meta_id).unwrap_or(session_id);
 
     // cwd에서 프로젝트명 추출: "/Users/d9ng/proj/seCall" → "seCall"
     let project = meta_cwd
@@ -374,6 +404,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
         session_type: "interactive".to_string(),
         archived: false,
         archived_at: None,
+        launch: meta_launch,
     })
 }
 
@@ -459,6 +490,77 @@ pub fn rollout_file_ids(path: &Path) -> Option<RolloutFileIds> {
         thread_id,
         rollout_id,
     })
+}
+
+/// Refuse an opening header whose session ID is empty or names another thread
+/// than the rollout's filename.
+fn check_header_identity(
+    header_id: &str,
+    file_ids: Option<RolloutFileIds>,
+    path: &Path,
+) -> Result<()> {
+    if header_id.trim().is_empty() {
+        return Err(anyhow!("empty Codex session identity: {}", path.display()));
+    }
+    if let Some(ids) = file_ids {
+        if uuid::Uuid::parse_str(header_id).ok() != Some(ids.thread_id) {
+            return Err(anyhow!(
+                "Codex rollout identity conflict: filename={}, header={}",
+                ids.thread_id,
+                header_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The session a rollout is indexed as, given the ID its header names.
+///
+/// A reverted thread's replacement rollout carries the thread's header ID,
+/// but its turns are not the original rollout's: indexing it under the
+/// header ID would overwrite that session.
+fn indexed_session_id(
+    file_ids: Option<RolloutFileIds>,
+    header_id: Option<String>,
+) -> Option<String> {
+    match file_ids {
+        Some(ids) if ids.is_revert() => Some(ids.rollout_id.to_string()),
+        _ => header_id.or_else(|| file_ids.map(|ids| ids.rollout_id.to_string())),
+    }
+}
+
+/// The session a rollout is indexed as and how it was launched, read from the
+/// opening `session_meta` header alone. `None` when the rollout does not open
+/// with a header the parser would accept.
+pub fn read_rollout_launch(path: &Path) -> Result<Option<(String, Launch)>> {
+    let file = std::fs::File::open(path)?;
+    let mut lines = std::io::BufReader::new(file).lines();
+    let first = loop {
+        match lines.next() {
+            Some(line) => {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    break line;
+                }
+            }
+            None => return Ok(None),
+        }
+    };
+    let Ok(record) = serde_json::from_str::<JsonlLine>(first.trim()) else {
+        return Ok(None);
+    };
+    if record.line_type != "session_meta" {
+        return Ok(None);
+    }
+    let Ok(meta) = serde_json::from_value::<SessionMeta>(record.payload) else {
+        return Ok(None);
+    };
+    let file_ids = rollout_file_ids(path);
+    if check_header_identity(&meta.id, file_ids, path).is_err() {
+        return Ok(None);
+    }
+    let launch = meta.launch();
+    Ok(indexed_session_id(file_ids, Some(meta.id)).map(|id| (id, launch)))
 }
 
 /// Position of the assistant turn a tool call belongs to. Codex can call a tool
@@ -864,6 +966,98 @@ mod tests {
             })
         );
         assert_eq!(ids("rollout-test-uuid-abc.jsonl"), None);
+    }
+
+    #[test]
+    fn source_label_names_the_variant_path() {
+        let label = |json: &str| source_label(&serde_json::from_str(json).unwrap());
+        assert_eq!(label(r#""exec""#).as_deref(), Some("exec"));
+        assert_eq!(
+            label(r#"{"subagent":"review"}"#).as_deref(),
+            Some("subagent:review")
+        );
+        assert_eq!(
+            label(r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}}"#).as_deref(),
+            Some("subagent:thread_spawn")
+        );
+        assert_eq!(
+            label(r#"{"subagent":{"other":"guardian"}}"#).as_deref(),
+            Some("subagent:other:guardian")
+        );
+        assert_eq!(label("null"), None);
+        assert_eq!(label(r#""""#), None);
+        assert_eq!(label(r#"{"a":1,"b":2}"#), None);
+    }
+
+    #[test]
+    fn test_codex_records_how_the_session_was_launched() {
+        let user = r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+        let launched = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"test-uuid","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}},"originator":"codex_exec"}}"#,
+            user,
+        ]);
+        assert_eq!(
+            parse_codex_jsonl(launched.path()).unwrap().launch,
+            Launch {
+                source: Some("subagent:thread_spawn".to_string()),
+                client: Some("codex_exec".to_string()),
+            }
+        );
+
+        // Older rollouts record neither.
+        let older = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"test-uuid"}}"#,
+            user,
+        ]);
+        assert_eq!(
+            parse_codex_jsonl(older.path()).unwrap().launch,
+            Launch::default()
+        );
+    }
+
+    #[test]
+    fn test_read_rollout_launch_reads_the_session_the_parser_indexes() {
+        const THREAD: &str = "01a11b1e-a266-77d2-8b52-e0ccbc77acee";
+        const ROLLOUT: &str = "01a12c3d-0000-7000-8000-000000000001";
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = |name: &str, header_id: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "\n{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{header_id}\",\"source\":\"exec\",\"originator\":\"Claude Code\"}}}}\n\
+                     {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}}}\n"
+                ),
+            )
+            .unwrap();
+            read_rollout_launch(&path).unwrap()
+        };
+        let launch = Launch {
+            source: Some("exec".to_string()),
+            client: Some("Claude Code".to_string()),
+        };
+
+        assert_eq!(
+            rollout(
+                &format!("rollout-2026-10-08T19-45-54-{THREAD}.jsonl"),
+                THREAD
+            ),
+            Some((THREAD.to_string(), launch.clone()))
+        );
+        // A reverted thread's replacement rollout is indexed under its own ID.
+        assert_eq!(
+            rollout(
+                &format!("rollout-2026-10-08T19-45-54-{THREAD}_{ROLLOUT}.jsonl"),
+                THREAD
+            ),
+            Some((ROLLOUT.to_string(), launch))
+        );
+        // The parser refuses a header naming another thread.
+        assert_eq!(rollout(&format!("rollout-{ROLLOUT}.jsonl"), THREAD), None);
+
+        let headless = dir.path().join(format!("rollout-{THREAD}.jsonl"));
+        std::fs::write(&headless, "{\"type\":\"response_item\",\"payload\":{}}\n").unwrap();
+        assert_eq!(read_rollout_launch(&headless).unwrap(), None);
     }
 
     #[test]

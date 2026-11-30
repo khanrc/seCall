@@ -237,6 +237,24 @@ impl Database {
                 Ok(())
             })?;
         }
+        if current < 16 {
+            // How each session was launched, for classification rules. Rows
+            // indexed before this stay NULL until `secall classify` reads this
+            // host's rollouts again, or `secall sync` reads another host's
+            // Markdown again (REPARSE_REVISION 3). One transaction, so a
+            // concurrent opener finds the columns added once it gets the lock.
+            self.with_transaction(|| {
+                for column in ["launch_source", "launch_client"] {
+                    if !self.column_exists("sessions", column)? {
+                        self.conn.execute(
+                            &format!("ALTER TABLE sessions ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
         if current < CURRENT_SCHEMA_VERSION {
             self.conn.execute(
                 "INSERT OR REPLACE INTO config(key, value) VALUES ('schema_version', ?1)",
@@ -529,6 +547,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         }
     }
 

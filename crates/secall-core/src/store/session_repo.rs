@@ -77,15 +77,17 @@ impl SessionRepo for Database {
         // identity columns are left untouched on conflict — INSERT OR IGNORE
         // used to freeze turn_count at the first-ingest value.
         self.conn().execute(
-            "INSERT INTO sessions(id, agent, model, project, cwd, git_branch, host, start_time, end_time, turn_count, tokens_in, tokens_out, tools_used, tags, summary, ingested_at, status, session_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO sessions(id, agent, model, project, cwd, git_branch, host, start_time, end_time, turn_count, tokens_in, tokens_out, tools_used, tags, summary, ingested_at, status, session_type, launch_source, launch_client)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                  end_time = excluded.end_time,
                  turn_count = excluded.turn_count,
                  tokens_in = excluded.tokens_in,
                  tokens_out = excluded.tokens_out,
                  tools_used = excluded.tools_used,
-                 model = COALESCE(excluded.model, model)",
+                 model = COALESCE(excluded.model, model),
+                 launch_source = excluded.launch_source,
+                 launch_client = excluded.launch_client",
             rusqlite::params![
                 session.id,
                 session.agent.as_str(),
@@ -105,6 +107,8 @@ impl SessionRepo for Database {
                 Utc::now().to_rfc3339(),
                 "raw",
                 &session.session_type,
+                session.launch.source,
+                session.launch.client,
             ],
         )?;
         Ok(())
@@ -570,6 +574,10 @@ impl Database {
 
     /// vault 마크다운의 frontmatter로 sessions 테이블에 insert. The caller
     /// stores the turns read from the Markdown body, each with its FTS row.
+    ///
+    /// A new row takes the type the Markdown records, which the host that
+    /// rendered it gave by the same rules; `secall classify` then keeps it
+    /// with this host's rules. An existing row keeps its type.
     pub fn insert_session_from_vault(
         &self,
         fm: &crate::ingest::markdown::SessionFrontmatter,
@@ -583,12 +591,12 @@ impl Database {
                 id, agent, model, project, cwd, git_branch, host,
                 start_time, end_time, turn_count, tokens_in, tokens_out,
                 tools_used, vault_path, summary, ingested_at, status,
-                is_archived, archived_at
+                is_archived, archived_at, session_type, launch_source, launch_client
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, NULL, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, datetime('now'), 'reindexed',
-                ?15, ?16
+                ?15, ?16, COALESCE(?17, 'interactive'), ?18, ?19
             )",
             rusqlite::params![
                 fm.session_id,
@@ -607,6 +615,9 @@ impl Database {
                 fm.summary,
                 archived_int,
                 archived_at,
+                fm.session_type,
+                fm.launch_source,
+                fm.launch_client,
             ],
         )?;
 
@@ -615,11 +626,15 @@ impl Database {
         // 옛 값으로 남아 RRF 강등 판단이 stale 해진다. archive 와 함께 turn_count 도
         // frontmatter 값으로 동기화.
         self.conn().execute(
-            "UPDATE sessions SET is_archived = ?1, archived_at = ?2, turn_count = ?3 WHERE id = ?4",
+            "UPDATE sessions SET is_archived = ?1, archived_at = ?2, turn_count = ?3,
+                 launch_source = ?4, launch_client = ?5
+             WHERE id = ?6",
             rusqlite::params![
                 archived_int,
                 archived_at,
                 fm.turns.unwrap_or(0),
+                fm.launch_source,
+                fm.launch_client,
                 fm.session_id
             ],
         )?;
@@ -731,8 +746,9 @@ impl Database {
                      model = ?1, project = ?2, cwd = ?3, start_time = ?4, end_time = ?5,
                      turn_count = ?6, tokens_in = ?7, tokens_out = ?8, tools_used = ?9,
                      vault_path = ?10, summary = ?11, is_archived = ?12, archived_at = ?13,
-                     source_size = ?14, source_mtime = ?15
-                 WHERE id = ?16",
+                     source_size = ?14, source_mtime = ?15, launch_source = ?16,
+                     launch_client = ?17
+                 WHERE id = ?18",
                 rusqlite::params![
                     fm.model,
                     fm.project,
@@ -749,6 +765,8 @@ impl Database {
                     fm.archived_at,
                     snapshot.0,
                     snapshot.1,
+                    fm.launch_source,
+                    fm.launch_client,
                     id,
                 ],
             )?;
@@ -939,6 +957,7 @@ impl Database {
             session_type: session_type.unwrap_or_else(|| "interactive".to_string()),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         })
     }
 
@@ -950,15 +969,19 @@ impl Database {
     /// one, so long transcripts after it are never loaded.
     #[allow(clippy::type_complexity)]
     pub fn get_all_sessions_for_classify(&self) -> Result<Vec<ClassifyRow>> {
-        let mut sessions_stmt = self
-            .conn()
-            .prepare("SELECT id, project, session_type FROM sessions")?;
-        let sessions: Vec<(String, Option<String>, String)> = sessions_stmt
+        let mut sessions_stmt = self.conn().prepare(
+            "SELECT id, project, session_type, launch_source, launch_client FROM sessions",
+        )?;
+        let sessions: Vec<(String, Option<String>, String, crate::ingest::Launch)> = sessions_stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    crate::ingest::Launch {
+                        source: row.get(3)?,
+                        client: row.get(4)?,
+                    },
                 ))
             })?
             .filter_map(|r| r.ok())
@@ -970,7 +993,7 @@ impl Database {
              ORDER BY turn_index",
         )?;
         let mut out = Vec::with_capacity(sessions.len());
-        for (id, project, session_type) in sessions {
+        for (id, project, session_type, launch) in sessions {
             let mut first_real = String::new();
             let mut rows = user_turns.query([&id])?;
             while let Some(row) = rows.next()? {
@@ -984,6 +1007,7 @@ impl Database {
             out.push(ClassifyRow {
                 id,
                 project,
+                launch,
                 session_type,
                 first_user_content: first_real,
             });
@@ -1056,6 +1080,18 @@ impl Database {
         self.conn().execute(
             "UPDATE sessions SET session_type = ?1 WHERE id = ?2",
             rusqlite::params![session_type, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_launch(
+        &self,
+        session_id: &str,
+        launch: &crate::ingest::Launch,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE sessions SET launch_source = ?1, launch_client = ?2 WHERE id = ?3",
+            rusqlite::params![launch.source, launch.client, session_id],
         )?;
         Ok(())
     }
@@ -1630,6 +1666,7 @@ pub enum VaultRefresh {
 pub struct ClassifyRow {
     pub id: String,
     pub project: Option<String>,
+    pub launch: crate::ingest::Launch,
     /// The stored type; empty when the column is NULL.
     pub session_type: String,
     /// The first user turn a harness did not inject; empty when there is none.
@@ -1789,6 +1826,7 @@ mod tests {
             session_type: "interactive".to_string(),
             archived: false,
             archived_at: None,
+            launch: Default::default(),
         };
         db.insert_session(&session).unwrap();
         // Tool-only turn: empty content, one tool call. Without actions_json the
@@ -1986,6 +2024,52 @@ mod tests {
         assert_eq!(is_archived_after, 1);
     }
 
+    #[test]
+    fn test_insert_session_from_vault_takes_markdown_type_and_launch_facts() {
+        let db = Database::open_memory().unwrap();
+        let row = |id: &str| -> (String, Option<String>, Option<String>) {
+            db.conn()
+                .query_row(
+                    "SELECT session_type, launch_source, launch_client FROM sessions WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+
+        let mut fm = make_fm("sess-launched", None);
+        fm.session_type = Some("automated".to_string());
+        fm.launch_source = Some("exec".to_string());
+        db.insert_session_from_vault(&fm, "raw/.sessions/l.md")
+            .unwrap();
+        assert_eq!(
+            row("sess-launched"),
+            ("automated".to_string(), Some("exec".to_string()), None)
+        );
+
+        // A row this host already classified keeps its type; facts follow the
+        // Markdown.
+        db.update_session_type("sess-launched", "code_review")
+            .unwrap();
+        fm.session_type = Some("interactive".to_string());
+        fm.launch_client = Some("Claude Code".to_string());
+        db.insert_session_from_vault(&fm, "raw/.sessions/l.md")
+            .unwrap();
+        assert_eq!(
+            row("sess-launched"),
+            (
+                "code_review".to_string(),
+                Some("exec".to_string()),
+                Some("Claude Code".to_string())
+            )
+        );
+
+        // Markdown rendered before types were recorded.
+        db.insert_session_from_vault(&make_fm("sess-untyped", None), "raw/.sessions/u.md")
+            .unwrap();
+        assert_eq!(row("sess-untyped").0, "interactive");
+    }
+
     // P89 (#100, Gemini PR #101): 재인덱싱 시 turn_count 가 frontmatter 값으로
     // 동기화되는지 (INSERT OR IGNORE 로 stale 하게 남지 않는지).
     #[test]
@@ -2142,6 +2226,37 @@ mod tests {
             3
         );
         assert_eq!(db.get_source_meta("sess-mac").unwrap(), Some((10, 20)));
+    }
+
+    #[test]
+    fn test_refresh_session_from_vault_follows_launch_facts_and_keeps_the_type() {
+        let db = Database::open_memory().unwrap();
+        let mut fm = indexed_foreign_session(&db);
+        db.update_session_type("sess-mac", "code_review").unwrap();
+        fm.launch_source = Some("subagent:thread_spawn".to_string());
+        fm.session_type = Some("automated".to_string());
+        let turns = [
+            vault_turn(0, crate::ingest::Role::User, "list files"),
+            vault_turn(1, crate::ingest::Role::Assistant, "One file"),
+        ];
+        db.refresh_session_from_vault(
+            &fm,
+            "raw/.sessions/mac.md",
+            &turns,
+            &|t: &Turn| t.content.clone(),
+            (10, 20),
+        )
+        .unwrap();
+        let (session_type, source): (String, Option<String>) = db
+            .conn()
+            .query_row(
+                "SELECT session_type, launch_source FROM sessions WHERE id = 'sess-mac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(session_type, "code_review", "this host's classification");
+        assert_eq!(source.as_deref(), Some("subagent:thread_spawn"));
     }
 
     #[test]
